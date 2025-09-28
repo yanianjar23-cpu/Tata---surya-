@@ -1,0 +1,447 @@
+<!-- AR_Tata_Surya_markerless.html - Fixed and robust version
+     Fixes applied:
+     - Use proper ES module imports for three.js and ARButton (no script tag type mismatch).
+     - Removed stray HTML comment that followed a closing </script> (that caused ambiguous script errors in some browsers).
+     - Provided a small non-module startAR() shim so the cover button works immediately, and the module listens for a 'startAR' event.
+     - Kept full AR + desktop fallback logic, texture toggle, LOD quality, planet info pop-up, and Saturn ring.
+     - Error handling added for devices/browsers without WebXR.
+
+  Usage notes:
+  - Serve over HTTPS or from localhost for WebXR.
+  - Open on a WebXR-capable device (Chrome on Android recommended) to use markerless AR hit-test.
+-->
+
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">
+  <title>AR Tata Surya (Markerless) - LKPD</title>
+  <style>
+    html,body{height:100%;margin:0;font-family:system-ui,Segoe UI,Roboto;background:#000;color:#fff}
+    #cover{position:absolute;top:0;left:0;width:100%;height:100%;background:linear-gradient(160deg,#1a237e,#000);display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;z-index:100;color:white;padding:20px}
+    #cover h1{font-size:32px;margin-bottom:10px}
+    #cover h2{font-size:22px;margin-bottom:30px;font-weight:400}
+    #cover button{padding:12px 24px;font-size:18px;background:#3949ab;color:white;border:none;border-radius:10px;cursor:pointer}
+    #container{width:100%;height:100%;position:relative;overflow:hidden}
+    canvas{display:block}
+    .ui{position:absolute;left:12px;top:12px;z-index:20;backdrop-filter: blur(6px);background:rgba(255,255,255,0.05);padding:10px;border-radius:10px;color:#fff;min-width:240px}
+    .ui label, .ui button{display:block;margin:6px 0}
+    .small{font-size:13px;opacity:0.9}
+    #message{position:absolute;left:50%;transform:translateX(-50%);bottom:18px;background:rgba(0,0,0,0.6);color:#fff;padding:8px 12px;border-radius:8px;font-size:14px}
+    #infoCard{position:absolute;right:12px;top:12px;z-index:21;background:rgba(0,0,0,0.7);color:#fff;padding:12px;border-radius:10px;min-width:180px;display:none}
+    #quality{display:flex;gap:6px;align-items:center}
+    #quality select{min-width:120px}
+  </style>
+</head>
+<body>
+  <div id="cover">
+    <h1>Lembar Kegiatan Peserta Didik (LKPD)</h1>
+    <h2>Materi: Sistem Tata Surya (Augmented Reality Markerless)</h2>
+    <p>Nama: ..................................................<br>
+    Kelas: ...............  |  Guru: ..........................</p>
+    <button id="coverStart">Mulai</button>
+  </div>
+
+  <div id="container" style="display:none"></div>
+  <div class="ui" id="ui" style="display:none">
+    <div style="font-weight:700">AR Tata Surya</div>
+    <div class="small">Pilih planet & atur jarak orbit. Ketuk planet untuk melihat informasi.</div>
+
+    <label>Planet:
+      <select id="planetSelect">
+        <option value="mercury">Merkurius</option>
+        <option value="venus">Venus</option>
+        <option value="earth">Bumi</option>
+        <option value="mars">Mars</option>
+        <option value="jupiter">Jupiter</option>
+        <option value="saturn">Saturnus</option>
+        <option value="uranus">Uranus</option>
+        <option value="neptune">Neptunus</option>
+      </select>
+    </label>
+
+    <label>Jarak orbit (m): <span id="radiusVal">1.2</span>
+      <input id="radius" type="range" min="0.3" max="3.5" step="0.05" value="1.2" />
+    </label>
+
+    <label>Kecepatan orbit: <span id="speedVal">1.0</span>
+      <input id="speed" type="range" min="0.1" max="3.0" step="0.1" value="1.0" />
+    </label>
+
+    <div id="quality" class="small">Kualitas: <select id="qualitySelect"><option value="high">Tinggi</option><option value="medium">Sedang</option><option value="low">Rendah</option></select></div>
+
+    <button id="toggleAnim">Hentikan Animasi</button>
+    <button id="toggleTextures">Toggle Textures</button>
+    <button id="resetPos">Reset Posisi</button>
+    <div class="small">(Untuk AR: tekan "Enter AR" lalu ketuk layar untuk menempatkan.)</div>
+  </div>
+
+  <div id="infoCard"></div>
+  <div id="message">Memuat...</div>
+
+  <!-- small non-module shim so cover button works immediately -->
+  <script>
+    document.getElementById('coverStart').addEventListener('click', ()=>{
+      // hide cover and show app UI
+      document.getElementById('cover').style.display='none';
+      document.getElementById('container').style.display='block';
+      document.getElementById('ui').style.display='block';
+      // notify module script (if it has loaded) to start/initialize
+      window.dispatchEvent(new CustomEvent('startAR'));
+    });
+  </script>
+
+  <!-- main app: use ES modules to import three.js and ARButton correctly -->
+  <script type="module">
+    import * as THREE from 'https://unpkg.com/three@0.152.2/build/three.module.js';
+    import { ARButton } from 'https://unpkg.com/three@0.152.2/examples/jsm/webxr/ARButton.js';
+
+    // --- Scene setup ---
+    const container = document.getElementById('container');
+    const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true});
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.xr.enabled = true;
+    container.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(70, window.innerWidth/window.innerHeight, 0.01, 20);
+
+    const light = new THREE.HemisphereLight(0xffffff, 0x444444, 1.2);
+    scene.add(light);
+    const pLight = new THREE.PointLight(0xffffff, 2, 100);
+    pLight.position.set(0,0,0);
+    scene.add(pLight);
+
+    const worldRoot = new THREE.Group();
+    scene.add(worldRoot);
+
+    // Sun
+    const sun = new THREE.Mesh(new THREE.SphereGeometry(0.25, 32, 32), new THREE.MeshBasicMaterial({color:0xffdd66}));
+    worldRoot.add(sun);
+
+    // Planet definitions
+    const planetsDef = [
+      {id:'mercury', color:0x9e9e9e, radius:0.04, dist:0.45, speed:4.8},
+      {id:'venus',   color:0xd9b38c, radius:0.06, dist:0.65, speed:3.5},
+      {id:'earth',   color:0x2a6fdb, radius:0.067, dist:1.0, speed:2.98},
+      {id:'mars',    color:0xff6b6b, radius:0.05, dist:1.5, speed:2.4},
+      {id:'jupiter', color:0xd1a17a, radius:0.14, dist:2.2, speed:1.3},
+      {id:'saturn',  color:0xe2c08a, radius:0.12, dist:2.8, speed:0.9},
+      {id:'uranus',  color:0x99e6ff, radius:0.09, dist:3.3, speed:0.6},
+      {id:'neptune', color:0x4667ff, radius:0.09, dist:3.6, speed:0.5}
+    ];
+
+    const planetInfo = {
+      mercury: {name:'Merkurius', diameter:4879, distanceAU:0.39},
+      venus:   {name:'Venus', diameter:12104, distanceAU:0.72},
+      earth:   {name:'Bumi', diameter:12742, distanceAU:1.00},
+      mars:    {name:'Mars', diameter:6779, distanceAU:1.52},
+      jupiter: {name:'Jupiter', diameter:139820, distanceAU:5.20},
+      saturn:  {name:'Saturnus', diameter:116460, distanceAU:9.58},
+      uranus:  {name:'Uranus', diameter:50724, distanceAU:19.2},
+      neptune: {name:'Neptunus', diameter:49244, distanceAU:30.05}
+    };
+
+    // textures (local fallback to CDN)
+    const texBaseLocal = 'textures/';
+    const texBaseCDN = 'https://threejs.org/examples/textures/planets/';
+
+    const loader = new THREE.TextureLoader();
+    let texturesOn = false;
+
+    // helper create label sprite
+    function makeLabel(text){
+      const canvas = document.createElement('canvas');
+      canvas.width = 512; canvas.height = 128;
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+      ctx.font = '28px sans-serif'; ctx.fillStyle = 'white'; ctx.textAlign = 'center';
+      ctx.fillText(text, canvas.width/2, canvas.height/2 + 10);
+      const tex = new THREE.CanvasTexture(canvas);
+      const mat = new THREE.SpriteMaterial({map:tex, depthTest:false});
+      const sp = new THREE.Sprite(mat);
+      sp.scale.set(0.6, 0.25, 1);
+      return sp;
+    }
+
+    // LOD quality helper
+    function segmentsForQuality(q, base){
+      if(q==='high') return base;
+      if(q==='medium') return Math.max(6, Math.floor(base*0.6));
+      return Math.max(4, Math.floor(base*0.35));
+    }
+
+    // maintain planets map
+    const planets = {};
+
+    function createPlanetMesh(def, quality){
+      const seg = segmentsForQuality(quality, 24);
+      const geom = new THREE.SphereGeometry(def.radius, seg, seg);
+      const mat = new THREE.MeshStandardMaterial({color:def.color, metalness:0.1, roughness:0.8});
+      const mesh = new THREE.Mesh(geom, mat);
+      mesh.position.set(def.dist, 0, 0);
+      return {mesh, mat};
+    }
+
+    function buildPlanets(quality='high'){
+      // remove existing
+      Object.values(planets).forEach(p => { if(p.parent) worldRoot.remove(p.parent); });
+      Object.keys(planets).forEach(k=>delete planets[k]);
+
+      planetsDef.forEach(def => {
+        const parent = new THREE.Object3D();
+        parent.userData = {angle: Math.random()*Math.PI*2, dist: def.dist, speed: def.speed};
+
+        const {mesh, mat} = createPlanetMesh(def, quality);
+        parent.add(mesh);
+
+        const label = makeLabel(def.id ? def.id.charAt(0).toUpperCase() + def.id.slice(1) : '');
+        label.position.set(def.dist, def.radius + 0.08, 0);
+        parent.add(label);
+
+        worldRoot.add(parent);
+
+        planets[def.id] = {parent, mesh, def, label, mat};
+      });
+
+      // Saturn ring
+      const sat = planets['saturn'];
+      if(sat){
+        const outer = sat.def.radius * 2.8;
+        const inner = sat.def.radius * 1.2;
+        const ringGeo = new THREE.RingGeometry(inner, outer, 64);
+        const ringMat = new THREE.MeshBasicMaterial({side:THREE.DoubleSide, opacity:0.8, transparent:true});
+        const ring = new THREE.Mesh(ringGeo, ringMat);
+        ring.rotation.x = -Math.PI/2 * 0.4;
+        ring.position.y = 0;
+        sat.mesh.add(ring);
+        sat.ring = ring;
+      }
+    }
+
+    // orbit visuals
+    function addOrbitRings(){
+      planetsDef.forEach(d => {
+        const g = new THREE.RingGeometry(d.dist-0.002, d.dist+0.002, 128);
+        const m = new THREE.MeshBasicMaterial({color:0xffffff, opacity:0.06, transparent:true, side:THREE.DoubleSide});
+        const ring = new THREE.Mesh(g,m);
+        ring.rotation.x = -Math.PI/2;
+        ring.position.y = -0.001;
+        worldRoot.add(ring);
+      });
+    }
+    addOrbitRings();
+
+    // UI refs
+    const message = document.getElementById('message');
+    const planetSelect = document.getElementById('planetSelect');
+    const radiusRange = document.getElementById('radius');
+    const radiusVal = document.getElementById('radiusVal');
+    const speedRange = document.getElementById('speed');
+    const speedVal = document.getElementById('speedVal');
+    const toggleAnimBtn = document.getElementById('toggleAnim');
+    const toggleTexturesBtn = document.getElementById('toggleTextures');
+    const resetBtn = document.getElementById('resetPos');
+    const infoCard = document.getElementById('infoCard');
+    const qualitySelect = document.getElementById('qualitySelect');
+
+    let animateRunning = true;
+    let globalSpeed = 1.0;
+
+    // Setup default UI values once planets exist
+    function syncUIForSelectedPlanet(){
+      const id = planetSelect.value;
+      const p = planets[id];
+      if(!p) return;
+      radiusRange.value = p.parent.userData.dist;
+      radiusVal.innerText = Number(p.parent.userData.dist).toFixed(2);
+      speedRange.value = p.parent.userData.speed;
+      speedVal.innerText = Number(p.parent.userData.speed).toFixed(2);
+    }
+
+    planetSelect.addEventListener('change', ()=>{ syncUIForSelectedPlanet(); });
+
+    radiusRange.addEventListener('input', ()=>{
+      const id = planetSelect.value; const v = Number(radiusRange.value);
+      radiusVal.innerText = v.toFixed(2);
+      if(planets[id]){ planets[id].parent.userData.dist = v; planets[id].mesh.position.set(v,0,0); planets[id].label.position.set(v, planets[id].def.radius + 0.08, 0); }
+    });
+
+    speedRange.addEventListener('input', ()=>{ const id=planetSelect.value; const v = Number(speedRange.value); speedVal.innerText = v.toFixed(2); if(planets[id]) planets[id].parent.userData.speed = v; });
+
+    toggleAnimBtn.addEventListener('click', ()=>{ animateRunning = !animateRunning; toggleAnimBtn.innerText = animateRunning? 'Hentikan Animasi' : 'Mulai Animasi'; });
+
+    toggleTexturesBtn.addEventListener('click', ()=>{
+      texturesOn = !texturesOn;
+      if(texturesOn){
+        Object.keys(planets).forEach(id => {
+          const p = planets[id];
+          const localUrl = texBaseLocal + id + '.jpg';
+          loader.load(localUrl, tex => { p.mat.map = tex; p.mat.needsUpdate = true; }, undefined, ()=>{
+            const cdn = texBaseCDN + (id==='earth'? 'earth_atmos_2048.jpg' : id + '.jpg');
+            loader.load(cdn, tex2 => { p.mat.map = tex2; p.mat.needsUpdate = true; });
+          });
+        });
+        toggleTexturesBtn.innerText = 'Textures: ON';
+      } else {
+        Object.values(planets).forEach(p => { p.mat.map = null; p.mat.needsUpdate = true; });
+        toggleTexturesBtn.innerText = 'Textures: OFF';
+      }
+    });
+
+    resetBtn.addEventListener('click', ()=>{
+      Object.values(planets).forEach(p => {
+        p.parent.userData.dist = p.def.dist;
+        p.parent.userData.angle = Math.random()*Math.PI*2;
+        p.parent.userData.speed = p.def.speed;
+        p.mesh.position.set(p.def.dist,0,0);
+        p.label.position.set(p.def.dist, p.def.radius + 0.08, 0);
+      });
+      message.innerText = 'Posisi direset.';
+      setTimeout(()=>message.innerText = '', 1500);
+    });
+
+    qualitySelect.addEventListener('change', ()=>{ buildPlanets(qualitySelect.value); syncUIForSelectedPlanet(); });
+
+    // Raycaster for clicks/taps to show info
+    const raycaster = new THREE.Raycaster();
+    const mouse = new THREE.Vector2();
+    function onPointer(event){
+      let x,y;
+      if(event.touches && event.touches.length){ x = (event.touches[0].clientX / window.innerWidth) * 2 - 1; y = - (event.touches[0].clientY / window.innerHeight) * 2 + 1; }
+      else { x = (event.clientX / window.innerWidth) * 2 - 1; y = - (event.clientY / window.innerHeight) * 2 + 1; }
+      mouse.set(x,y); raycaster.setFromCamera(mouse, camera);
+      const meshes = Object.values(planets).map(p=>p.mesh);
+      const intersects = raycaster.intersectObjects(meshes, true);
+      if(intersects.length){ const mesh = intersects[0].object; const found = Object.values(planets).find(p=>p.mesh===mesh); if(found){ showInfo(found.def.id); } }
+    }
+    window.addEventListener('click', onPointer);
+    window.addEventListener('touchstart', onPointer);
+
+    function showInfo(id){
+      const info = planetInfo[id];
+      if(!info) return;
+      infoCard.style.display = 'block';
+      infoCard.innerHTML = `<strong>${info.name}</strong><br>Diameter: ${info.diameter.toLocaleString()} km<br>Jarak rata-rata: ${info.distanceAU} AU`;
+      setTimeout(()=>{ infoCard.style.display = 'none'; }, 6000);
+    }
+
+    // Reticle + hit-test variables
+    let controller;
+    let reticle;
+    let hitTestSource = null;
+    let hitTestSourceRequested = false;
+    let placed = false;
+
+    function initReticle(){
+      const ring = new THREE.RingGeometry(0.06,0.08,32);
+      const mat = new THREE.MeshBasicMaterial({color:0xffffff, side:THREE.DoubleSide, opacity:0.9, transparent:true});
+      reticle = new THREE.Mesh(ring, mat);
+      reticle.rotation.x = -Math.PI/2;
+      reticle.visible = false;
+      scene.add(reticle);
+    }
+    initReticle();
+
+    function setupController(){
+      controller = renderer.xr.getController(0);
+      controller.addEventListener('select', ()=>{
+        if(reticle.visible && !placed){
+          worldRoot.position.setFromMatrixPosition(reticle.matrix);
+          worldRoot.quaternion.setFromRotationMatrix(reticle.matrix);
+          placed = true;
+          message.innerText = 'Tata surya ditempatkan.';
+          setTimeout(()=>message.innerText = '', 2000);
+        }
+      });
+      scene.add(controller);
+    }
+
+    const clock = new THREE.Clock();
+    function render(){
+      const delta = clock.getDelta();
+      Object.values(planets).forEach(p => {
+        if(animateRunning){
+          p.parent.userData.angle += delta * 0.2 * p.parent.userData.speed * globalSpeed;
+          const a = p.parent.userData.angle;
+          const d = p.parent.userData.dist;
+          p.mesh.position.set(Math.cos(a)*d, 0, Math.sin(a)*d);
+          p.label.position.set(Math.cos(a)*d, p.def.radius + 0.08, Math.sin(a)*d);
+          p.mesh.rotation.y += delta * 0.4;
+        }
+        p.label.quaternion.copy(camera.quaternion);
+      });
+      renderer.render(scene, camera);
+    }
+
+    function animate(){ renderer.setAnimationLoop(render); }
+
+    // AR setup and fallback
+    async function startXRSessionIfSupported(){
+      try{
+        if(navigator.xr && await navigator.xr.isSessionSupported('immersive-ar')){
+          // Add AR button
+          document.body.appendChild(ARButton.createButton(renderer, { requiredFeatures: ['hit-test'] }));
+
+          renderer.xr.addEventListener('sessionstart', async ()=>{
+            setupController();
+            const session = renderer.xr.getSession();
+            const viewerSpace = await session.requestReferenceSpace('viewer');
+            session.requestHitTestSource({ space: viewerSpace }).then(source => { hitTestSource = source; });
+            hitTestSourceRequested = true;
+
+            session.addEventListener('end', ()=>{ hitTestSourceRequested = false; hitTestSource = null; placed = false; });
+          });
+
+          // override animation loop to update reticle with frame
+          renderer.setAnimationLoop(function(timestamp, frame){
+            if(frame && hitTestSource){
+              const referenceSpace = renderer.xr.getReferenceSpace();
+              const hitTestResults = frame.getHitTestResults(hitTestSource);
+              if(hitTestResults.length){
+                const hit = hitTestResults[0];
+                const pose = hit.getPose(referenceSpace);
+                reticle.visible = true;
+                reticle.matrix.fromArray(pose.transform.matrix);
+              } else {
+                reticle.visible = false;
+              }
+            }
+            render();
+          });
+
+        } else {
+          // Fallback: desktop preview
+          worldRoot.position.set(0, -0.4, -1.6);
+          camera.position.set(0,0,2);
+          message.innerText = 'Mode desktop: klik planet untuk info. Untuk AR, buka di ponsel dengan WebXR-enabled browser.';
+          animate();
+        }
+      } catch(err){
+        console.warn('AR init failed:', err);
+        worldRoot.position.set(0, -0.4, -1.6);
+        camera.position.set(0,0,2);
+        message.innerText = 'Tidak dapat memulai AR. Mode desktop aktif.';
+        animate();
+      }
+    }
+
+    // Build planets and start when cover triggers 'startAR' or on load (if cover already hidden)
+    buildPlanets('high');
+    window.addEventListener('startAR', ()=>{ startXRSessionIfSupported(); syncUIForSelectedPlanet(); });
+
+    // If user already clicked cover (shim dispatched), ensure we still init
+    // Also start desktop preview if the cover had been hidden prior to module load
+    if(document.getElementById('cover').style.display === 'none'){
+      startXRSessionIfSupported();
+      syncUIForSelectedPlanet();
+    }
+
+    // Handle resize
+    window.addEventListener('resize', ()=>{ renderer.setSize(window.innerWidth, window.innerHeight); camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix(); });
+
+  </script>
+
+</body>
+</html>
